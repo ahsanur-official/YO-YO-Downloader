@@ -107,7 +107,7 @@ export function classifyMediaError(rawStderr: string): FriendlyError {
     return {
       code: 'YOUTUBE_BOT_CHECK',
       message:
-        'YouTube blocked this cloud server IP with a bot check. Configure YTDLP_COOKIES_B64 or YTDLP_PROXY on your backend server (or run locally) to unlock YouTube downloads. Other platforms like Vimeo, TikTok, SoundCloud, and direct media links work right away.',
+        'YouTube blocked this cloud server IP with a bot check. Add YTDLP_COOKIES_B64 (or YTDLP_COOKIES) in your Render Environment Variables to unlock YouTube downloads. TikTok, Vimeo, X/Twitter, Reddit, SoundCloud, and direct links work immediately.',
       statusCode: 429,
     };
   }
