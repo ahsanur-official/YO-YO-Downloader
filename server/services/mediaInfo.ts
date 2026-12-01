@@ -453,6 +453,20 @@ export async function fetchMediaInfo(validatedUrl: string): Promise<MediaInfoRes
     }
     const rawMsg = err instanceof Error ? err.message : String(err);
     const classified = classifyMediaError(rawMsg);
+
+    // Fallback to direct platform extractors (e.g. Vimeo player config without login) when yt-dlp fails
+    if (
+      classified.code !== 'DRM_PROTECTED' &&
+      classified.code !== 'YOUTUBE_BOT_CHECK' &&
+      classified.code !== 'PRIVATE_VIDEO'
+    ) {
+      try {
+        return await extractMediaServerless(validatedUrl);
+      } catch {
+        // Keep the original yt-dlp classified error
+      }
+    }
+
     throw Object.assign(new Error(classified.message), {
       code: classified.code,
       statusCode: classified.statusCode,

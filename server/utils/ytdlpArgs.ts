@@ -56,13 +56,17 @@ function isYouTubeUrl(url: string): boolean {
 
 export function getYtDlpExtraArgs(targetUrl: string): string[] {
   const args: string[] = [];
+  const cookiesFile = resolveCookiesFile();
 
   if (isYouTubeUrl(targetUrl)) {
     args.push('--js-runtimes', 'node');
-    args.push('--extractor-args', 'youtube:player_client=android_vr,ios,tv,web');
+    // android_vr/ios clients ignore cookies; use web/tv when cookies are supplied
+    args.push(
+      '--extractor-args',
+      cookiesFile ? 'youtube:player_client=web,tv' : 'youtube:player_client=android_vr,web',
+    );
   }
 
-  const cookiesFile = resolveCookiesFile();
   if (cookiesFile) {
     args.push('--cookies', cookiesFile);
   }

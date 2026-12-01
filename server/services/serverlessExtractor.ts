@@ -599,8 +599,15 @@ async function tryYouTubeServerless(url: string): Promise<MediaInfoResponse | nu
         };
       };
 
+      const status = data.playabilityStatus?.status || '';
       const reason = (data.playabilityStatus?.reason || '').toLowerCase();
-      if (reason.includes('not a bot') || data.playabilityStatus?.status === 'LOGIN_REQUIRED') {
+      if (
+        res.status === 403 ||
+        res.status === 429 ||
+        reason.includes('not a bot') ||
+        status === 'LOGIN_REQUIRED' ||
+        status === 'UNPLAYABLE'
+      ) {
         sawBotCheck = true;
         continue;
       }
@@ -681,16 +688,14 @@ async function tryYouTubeServerless(url: string): Promise<MediaInfoResponse | nu
     }
   }
 
-  if (sawBotCheck) {
-    throw Object.assign(
-      new Error(
-        'YouTube blocked this cloud server IP with a bot check. To unlock YouTube on Vercel, connect a Docker yt-dlp backend via VITE_API_BASE_URL (with YTDLP_COOKIES) or set YOUTUBE_COOKIE in Vercel Environment Variables. TikTok, Vimeo, X/Twitter, Reddit, and direct media links work on Vercel right away.',
-      ),
-      { statusCode: 429, code: 'YOUTUBE_BOT_CHECK' },
-    );
-  }
-
-  return null;
+  throw Object.assign(
+    new Error(
+      sawBotCheck
+        ? 'YouTube blocked this cloud server IP with a bot check. Add YTDLP_COOKIES_B64 on your Render backend (or YOUTUBE_COOKIE on Vercel) to unlock YouTube downloads. TikTok, Vimeo, X/Twitter, Reddit, and direct media links work right away.'
+        : 'YouTube could not be fetched from this serverless endpoint. Refresh the page so your app connects to the Render backend (with YTDLP_COOKIES_B64 configured for YouTube).',
+    ),
+    { statusCode: 429, code: 'YOUTUBE_BOT_CHECK' },
+  );
 }
 
 async function tryOpenGraphHtml(url: string): Promise<MediaInfoResponse | null> {

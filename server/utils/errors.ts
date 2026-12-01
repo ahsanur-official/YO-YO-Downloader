@@ -120,7 +120,13 @@ export function classifyMediaError(rawStderr: string): FriendlyError {
     };
   }
 
-  if (text.includes('geo') || text.includes('not available in your country')) {
+  if (
+    text.includes('geo-restricted') ||
+    text.includes('geo restricted') ||
+    text.includes('not available in your country') ||
+    text.includes('blocked it in your country') ||
+    text.includes('not made this video available in your country')
+  ) {
     return {
       code: 'GEO_RESTRICTED',
       message: 'This video is geo-restricted in the server region and cannot be fetched.',
