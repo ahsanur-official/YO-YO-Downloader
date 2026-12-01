@@ -11,6 +11,9 @@ const ALLOWED_EXTS = new Set(['mp4', 'webm', 'mkv', 'mp3', 'm4a', 'wav', 'flac',
 
 function isAllowedMediaContentType(ct: string): boolean {
   const lower = ct.toLowerCase();
+  if (lower.includes('text/html') || lower.includes('application/json') || lower.includes('text/plain')) {
+    return false;
+  }
   return (
     lower.startsWith('video/') ||
     lower.startsWith('audio/') ||
@@ -44,14 +47,24 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     let upstream: Response | null = null;
 
     for (let hop = 0; hop < 5; hop += 1) {
+      const headers: Record<string, string> = {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        Accept: '*/*',
+      };
+      try {
+        const h = new URL(currentUrl).hostname.toLowerCase();
+        if (h.includes('vimeo.com') || h.includes('vimeocdn.com')) {
+          headers.Referer = 'https://vimeo.com/';
+        }
+      } catch {
+        // Ignore
+      }
+
       const response = await fetch(currentUrl, {
         redirect: 'manual',
         signal: AbortSignal.timeout(25000),
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-          Accept: '*/*',
-        },
+        headers,
       });
 
       if (response.status >= 300 && response.status < 400) {

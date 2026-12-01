@@ -65,6 +65,7 @@ export interface MediaInfo {
     hasFfmpeg: boolean;
     hasAria2c: boolean;
     hasYtdlp: boolean;
+    ffmpegUnavailableReason?: string | null;
   };
 }
 

@@ -26,6 +26,20 @@ function normalizeApiBase(raw: string | undefined | null): string {
 let resolvedApiBase = normalizeApiBase(import.meta.env.VITE_API_BASE_URL);
 let healthCheckPromise: Promise<string> | null = null;
 
+function extractReadableErrorText(rawText: string, status: number): string {
+  const cleaned = rawText
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) {
+    return `Unexpected server response (HTTP ${status}). Verify your backend service is running.`;
+  }
+  const snippet = cleaned.length > 220 ? `${cleaned.slice(0, 220)}…` : cleaned;
+  return `Server error (HTTP ${status}): ${snippet}`;
+}
+
 async function ensureApiBase(): Promise<string> {
   if (resolvedApiBase) return resolvedApiBase;
   if (!healthCheckPromise) {
@@ -35,10 +49,11 @@ async function ensureApiBase(): Promise<string> {
           cache: 'no-store',
           signal: AbortSignal.timeout(4000),
         });
-        if (res.ok) {
-          const ct = (res.headers.get('content-type') || '').toLowerCase();
-          if (ct.includes('application/json')) {
-            const data = (await res.json()) as {
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (res.ok && ct.includes('application/json')) {
+          const text = await res.text();
+          if (text.trim()) {
+            const data = JSON.parse(text) as {
               engine?: string;
               backendUrl?: string | null;
             };
@@ -77,6 +92,8 @@ export class ApiError extends Error {
 
 async function parseJsonResponse<T>(res: Response): Promise<T> {
   const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  const rawText = await res.text().catch(() => '');
+
   if (!contentType.includes('application/json')) {
     if (res.status === 404 || res.status === 405) {
       throw new ApiError(
@@ -85,17 +102,22 @@ async function parseJsonResponse<T>(res: Response): Promise<T> {
         res.status,
       );
     }
-    throw new ApiError(
-      `Unexpected server response (HTTP ${res.status}). If your Render backend is waking up from sleep, wait 30 seconds and try again.`,
-      'INVALID_RESPONSE',
-      res.status,
-    );
+    throw new ApiError(extractReadableErrorText(rawText, res.status), 'INVALID_RESPONSE', res.status);
   }
-  const data = await res.json().catch(() => ({}));
+
+  let data: Record<string, unknown> = {};
+  if (rawText.trim()) {
+    try {
+      data = JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      throw new ApiError(extractReadableErrorText(rawText, res.status), 'INVALID_JSON', res.status);
+    }
+  }
+
   if (!res.ok) {
     throw new ApiError(
-      data.error || `Request failed with status ${res.status}.`,
-      data.code || 'REQUEST_FAILED',
+      (typeof data.error === 'string' && data.error) || `Request failed with status ${res.status}.`,
+      (typeof data.code === 'string' && data.code) || 'REQUEST_FAILED',
       res.status,
     );
   }

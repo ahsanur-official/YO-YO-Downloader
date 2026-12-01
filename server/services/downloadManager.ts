@@ -13,7 +13,7 @@ import type {
   JobStatus,
   VideoContainer,
 } from '../types.ts';
-import { detectBinaries } from '../utils/binaries.ts';
+import { detectBinaries, ensureBinariesReady } from '../utils/binaries.ts';
 import {
   createJobDirectory,
   removeJobDirectory,
@@ -22,7 +22,7 @@ import {
 } from '../utils/cleanup.ts';
 import { classifyMediaError } from '../utils/errors.ts';
 import { formatSecondsToTimestamp, sanitizeDownloadFilename } from '../utils/validation.ts';
-import { getYtDlpExtraArgs } from '../utils/ytdlpArgs.ts';
+import { extractVimeoVideoInfo, getYtDlpExtraArgs, normalizeYtDlpTargetUrl } from '../utils/ytdlpArgs.ts';
 
 export interface ValidatedDownloadJobInput {
   url: string;
@@ -123,10 +123,13 @@ class DownloadManager {
       );
     }
 
-    const binaries = detectBinaries();
+    let binaries = detectBinaries();
+    if (!binaries.ytdlpPath || !binaries.hasFfmpeg) {
+      binaries = await ensureBinariesReady();
+    }
     if (!binaries.ytdlpPath) {
       throw Object.assign(
-        new Error('yt-dlp is not installed on the server. Follow the setup guide to install yt-dlp.'),
+        new Error('yt-dlp is not available on the server and automatic download failed.'),
         { statusCode: 503, code: 'YTDLP_MISSING' },
       );
     }
@@ -141,7 +144,10 @@ class DownloadManager {
 
     if (needsFfmpeg && !binaries.hasFfmpeg) {
       throw Object.assign(
-        new Error('FFmpeg is required for audio conversion, trimming, metadata, or subtitle embedding.'),
+        new Error(
+          binaries.ffmpegUnavailableReason ||
+            'FFmpeg is required for audio conversion, trimming, metadata, or subtitle embedding.',
+        ),
         { statusCode: 503, code: 'FFMPEG_MISSING' },
       );
     }
@@ -295,6 +301,9 @@ class DownloadManager {
       ? path.join(jobDir, '%(playlist_index,autonumber)02d - %(title).100B.%(ext)s')
       : path.join(jobDir, '%(title).120B.%(ext)s');
 
+    const normalized = normalizeYtDlpTargetUrl(input.url);
+    const isVimeo = Boolean(extractVimeoVideoInfo(input.url));
+
     const args: string[] = [
       '--no-config',
       '--no-exec',
@@ -311,6 +320,7 @@ class DownloadManager {
       '-o',
       outputTemplate,
       ...getYtDlpExtraArgs(input.url),
+      ...normalized.extraArgs,
     ];
 
     if (ffmpegPath) {
@@ -318,7 +328,7 @@ class DownloadManager {
     }
 
     // Use aria2c for high-speed multi-connection fetching when available and compatible
-    if (hasAria2c && !isTrimming) {
+    if (hasAria2c && !isTrimming && !isVimeo) {
       args.push('--downloader', 'aria2c', '--downloader-args', 'aria2c:-x 8 -s 8 -k 1M --summary-interval=1');
     }
 
@@ -403,7 +413,7 @@ class DownloadManager {
       args.push('--embed-thumbnail');
     }
 
-    args.push('--', input.url);
+    args.push('--', normalized.targetUrl);
     return args;
   }
 

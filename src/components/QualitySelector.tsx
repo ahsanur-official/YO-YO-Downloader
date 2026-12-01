@@ -247,6 +247,16 @@ export const QualitySelector: React.FC<QualitySelectorProps> = memo(
           )}
         </div>
 
+        {!media.capabilities.hasFfmpeg && (
+          <div
+            role="status"
+            className="mt-4 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs leading-relaxed text-amber-900 dark:text-amber-200"
+          >
+            {media.capabilities.ffmpegUnavailableReason ||
+              'FFmpeg is not installed on this server, so Audio extraction (MP3/M4A/FLAC/WAV), HD stream merging, and clip trimming are temporarily disabled.'}
+          </div>
+        )}
+
         {/* Quality Option Grid with Staggered Entrance */}
         {mode === 'video' ? (
           media.videoFormats.length > 0 ? (

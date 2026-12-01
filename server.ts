@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { apiRouter } from './server/routes/api.ts';
-import { detectBinaries } from './server/utils/binaries.ts';
+import { detectBinaries, ensureBinariesReady } from './server/utils/binaries.ts';
 import { startCleanupScheduler } from './server/utils/cleanup.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -85,8 +85,15 @@ async function startServer() {
   httpServer.listen(PORT, '0.0.0.0', () => {
     const bins = detectBinaries();
     console.log(
-      `YO YO Downloader server listening on http://0.0.0.0:${PORT} (${IS_PROD ? 'production' : 'development'}) | yt-dlp: ${bins.hasYtdlp ? 'ready' : 'missing'} | ffmpeg: ${bins.hasFfmpeg ? 'ready' : 'missing'} | aria2c: ${bins.hasAria2c ? 'ready' : 'optional'}`,
+      `YO YO Downloader server listening on http://0.0.0.0:${PORT} (${IS_PROD ? 'production' : 'development'}) | yt-dlp: ${bins.hasYtdlp ? 'ready' : 'bootstrapping...'} | ffmpeg: ${bins.hasFfmpeg ? 'ready' : 'bootstrapping...'} | aria2c: ${bins.hasAria2c ? 'ready' : 'optional'}`,
     );
+    if (!bins.hasYtdlp || !bins.hasFfmpeg) {
+      void ensureBinariesReady().then((updated) => {
+        console.log(
+          `[binaries] Bootstrap finished | yt-dlp: ${updated.hasYtdlp ? updated.ytdlpPath : 'missing'} | ffmpeg: ${updated.hasFfmpeg ? updated.ffmpegPath : updated.ffmpegUnavailableReason || 'missing'}`,
+        );
+      });
+    }
   });
 }
 

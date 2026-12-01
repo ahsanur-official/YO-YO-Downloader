@@ -113,6 +113,41 @@ function isYouTubeUrl(url: string): boolean {
   }
 }
 
+export function extractVimeoVideoInfo(url: string): { id: string; hash: string | null } | null {
+  try {
+    const parsed = new URL(url);
+    const host = parsed.hostname.toLowerCase();
+    if (host !== 'vimeo.com' && !host.endsWith('.vimeo.com')) {
+      return null;
+    }
+    const hashParam = parsed.searchParams.get('h');
+    const pathMatch = /\/(?:video\/|channels\/[^/]+\/|groups\/[^/]+\/videos\/|ondemand\/[^/]+\/)?(\d+)(?:\/([a-f0-9]+))?/i.exec(
+      parsed.pathname,
+    );
+    if (!pathMatch) return null;
+    return {
+      id: pathMatch[1],
+      hash: hashParam || pathMatch[2] || null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function normalizeYtDlpTargetUrl(url: string): { targetUrl: string; extraArgs: string[] } {
+  const vimeo = extractVimeoVideoInfo(url);
+  if (vimeo) {
+    const playerUrl = vimeo.hash
+      ? `https://player.vimeo.com/video/${vimeo.id}?h=${encodeURIComponent(vimeo.hash)}`
+      : `https://player.vimeo.com/video/${vimeo.id}`;
+    return {
+      targetUrl: playerUrl,
+      extraArgs: ['--referer', 'https://vimeo.com/'],
+    };
+  }
+  return { targetUrl: url, extraArgs: [] };
+}
+
 export function getYtDlpExtraArgs(targetUrl: string): string[] {
   const args: string[] = ['--retries', '1', '--extractor-retries', '1'];
   const cookiesFile = resolveCookiesFile();

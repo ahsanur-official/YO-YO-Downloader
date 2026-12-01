@@ -9,14 +9,15 @@ import type {
   VideoContainer,
   VideoFormatOption,
 } from '../types.ts';
-import { detectBinaries } from '../utils/binaries.ts';
+import { detectBinaries, ensureBinariesReady } from '../utils/binaries.ts';
 import { classifyMediaError } from '../utils/errors.ts';
-import { getYtDlpExtraArgs } from '../utils/ytdlpArgs.ts';
+import { getYtDlpExtraArgs, normalizeYtDlpTargetUrl } from '../utils/ytdlpArgs.ts';
 import { extractMediaServerless } from './serverlessExtractor.ts';
 
 interface RawYtDlpFormat {
   format_id?: string;
   ext?: string;
+  url?: string;
   height?: number | null;
   width?: number | null;
   fps?: number | null;
@@ -29,6 +30,14 @@ interface RawYtDlpFormat {
   vbr?: number | null;
   has_drm?: boolean | string | null;
   protocol?: string;
+}
+
+function isDrmFormat(f: RawYtDlpFormat): boolean {
+  if (f.has_drm) return true;
+  if (typeof f.url === 'string' && /\/(?:playlist\/drm|drm\/(?:cbcs|cenc|fairplay|widevine))\b/i.test(f.url)) {
+    return true;
+  }
+  return false;
 }
 
 interface RawYtDlpEntry {
@@ -334,10 +343,18 @@ function runYtDlpJson(ytdlpPath: string, args: string[], timeoutMs = 45000): Pro
 }
 
 export async function fetchMediaInfo(validatedUrl: string): Promise<MediaInfoResponse> {
-  const binaries = detectBinaries();
-  if (!binaries.ytdlpPath) {
-    return extractMediaServerless(validatedUrl);
+  let binaries = detectBinaries();
+  if (!binaries.ytdlpPath || !binaries.hasFfmpeg) {
+    binaries = await ensureBinariesReady();
   }
+  if (!binaries.ytdlpPath) {
+    const info = await extractMediaServerless(validatedUrl);
+    info.capabilities.hasFfmpeg = binaries.hasFfmpeg;
+    info.capabilities.ffmpegUnavailableReason = binaries.ffmpegUnavailableReason;
+    return info;
+  }
+
+  const normalized = normalizeYtDlpTargetUrl(validatedUrl);
 
   try {
     const info = await runYtDlpJson(binaries.ytdlpPath, [
@@ -351,18 +368,22 @@ export async function fetchMediaInfo(validatedUrl: string): Promise<MediaInfoRes
       '--socket-timeout',
       '20',
       ...getYtDlpExtraArgs(validatedUrl),
+      ...normalized.extraArgs,
       '--',
-      validatedUrl,
+      normalized.targetUrl,
     ]);
 
     if (
       info.has_drm ||
-      (Array.isArray(info.formats) && info.formats.length > 0 && info.formats.every((f) => Boolean(f.has_drm)))
+      (Array.isArray(info.formats) && info.formats.length > 0 && info.formats.every((f) => isDrmFormat(f)))
     ) {
-      throw Object.assign(new Error('This content is protected and cannot be downloaded.'), {
-        code: 'DRM_PROTECTED',
-        statusCode: 403,
-      });
+      throw Object.assign(
+        new Error('This video is DRM-protected (encrypted) by the platform and cannot be downloaded.'),
+        {
+          code: 'DRM_PROTECTED',
+          statusCode: 403,
+        },
+      );
     }
 
     const isPlaylist = info._type === 'playlist' && Array.isArray(info.entries) && info.entries.length > 1;
@@ -383,6 +404,7 @@ export async function fetchMediaInfo(validatedUrl: string): Promise<MediaInfoRes
       const firstUrl = playlistEntries[0]?.url;
       if (firstUrl && /^https?:\/\//i.test(firstUrl)) {
         try {
+          const normFirst = normalizeYtDlpTargetUrl(firstUrl);
           formatSource = await runYtDlpJson(
             binaries.ytdlpPath,
             [
@@ -394,8 +416,9 @@ export async function fetchMediaInfo(validatedUrl: string): Promise<MediaInfoRes
               '--socket-timeout',
               '20',
               ...getYtDlpExtraArgs(firstUrl),
+              ...normFirst.extraArgs,
               '--',
-              firstUrl,
+              normFirst.targetUrl,
             ],
             30000,
           );
@@ -407,7 +430,7 @@ export async function fetchMediaInfo(validatedUrl: string): Promise<MediaInfoRes
 
     const duration = typeof info.duration === 'number' ? info.duration : formatSource.duration ?? null;
     const rawFormats = Array.isArray(formatSource.formats)
-      ? formatSource.formats.filter((f) => !f.has_drm)
+      ? formatSource.formats.filter((f) => !isDrmFormat(f))
       : [];
 
     let videoFormats = buildVideoFormats(rawFormats, duration, binaries.hasFfmpeg);
@@ -421,12 +444,12 @@ export async function fetchMediaInfo(validatedUrl: string): Promise<MediaInfoRes
       ];
     }
 
-    const audioFormats = buildAudioFormats(duration);
+    const audioFormats = binaries.hasFfmpeg ? buildAudioFormats(duration) : [];
     const subtitles = buildSubtitles(formatSource);
 
     return {
       id: info.id || `media-${Date.now()}`,
-      url: info.webpage_url || validatedUrl,
+      url: validatedUrl,
       title: info.title || 'Untitled Media',
       uploader: info.uploader || info.channel || 'Unknown Creator',
       platform: info.extractor_key || info.extractor || 'Web',
@@ -445,6 +468,7 @@ export async function fetchMediaInfo(validatedUrl: string): Promise<MediaInfoRes
         hasFfmpeg: binaries.hasFfmpeg,
         hasAria2c: binaries.hasAria2c,
         hasYtdlp: binaries.hasYtdlp,
+        ffmpegUnavailableReason: binaries.ffmpegUnavailableReason,
       },
     };
   } catch (err: unknown) {
@@ -463,7 +487,7 @@ export async function fetchMediaInfo(validatedUrl: string): Promise<MediaInfoRes
       }
     })();
 
-    // Fallback to direct platform extractors (e.g. Vimeo player config without login) for non-YouTube URLs
+    // Fallback to direct platform extractors (e.g. direct MP4/MP3 links) for non-YouTube, non-DRM URLs
     if (
       !isYouTube &&
       classified.code !== 'DRM_PROTECTED' &&
@@ -471,8 +495,14 @@ export async function fetchMediaInfo(validatedUrl: string): Promise<MediaInfoRes
       classified.code !== 'PRIVATE_VIDEO'
     ) {
       try {
-        return await extractMediaServerless(validatedUrl);
-      } catch {
+        const fallback = await extractMediaServerless(validatedUrl);
+        fallback.capabilities.hasFfmpeg = binaries.hasFfmpeg;
+        fallback.capabilities.ffmpegUnavailableReason = binaries.ffmpegUnavailableReason;
+        return fallback;
+      } catch (fbErr) {
+        if (fbErr && typeof fbErr === 'object' && 'code' in fbErr && (fbErr as { code?: string }).code === 'DRM_PROTECTED') {
+          throw fbErr;
+        }
         // Keep the original yt-dlp classified error
       }
     }

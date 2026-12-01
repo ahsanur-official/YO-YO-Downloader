@@ -1,5 +1,6 @@
 import express, { type Request, type Response } from 'express';
 import rateLimit from 'express-rate-limit';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
@@ -7,7 +8,9 @@ import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
 import type { DownloadRequestPayload } from '../types.ts';
 import { downloadManager } from '../services/downloadManager.ts';
 import { fetchMediaInfo } from '../services/mediaInfo.ts';
-import { detectBinaries } from '../utils/binaries.ts';
+import { detectBinaries, ensureBinariesReady } from '../utils/binaries.ts';
+import { classifyMediaError } from '../utils/errors.ts';
+import { getYtDlpExtraArgs, normalizeYtDlpTargetUrl } from '../utils/ytdlpArgs.ts';
 import {
   parseTimeToSeconds,
   sanitizeDownloadFilename,
@@ -83,6 +86,7 @@ apiRouter.get('/health', (_req: Request, res: Response) => {
       hasYtdlp: binaries.hasYtdlp,
       hasFfmpeg: binaries.hasFfmpeg,
       hasAria2c: binaries.hasAria2c,
+      ffmpegUnavailableReason: binaries.ffmpegUnavailableReason,
     },
   });
 });
@@ -355,79 +359,259 @@ apiRouter.get('/thumbnail', async (req: Request, res: Response) => {
 
 const ALLOWED_STREAM_EXTS = new Set(['mp4', 'webm', 'mkv', 'mp3', 'm4a', 'wav', 'flac', 'opus', 'ogg']);
 
+function isValidMediaMime(ct: string): boolean {
+  const lower = ct.toLowerCase();
+  if (lower.includes('text/html') || lower.includes('application/json') || lower.includes('text/plain')) {
+    return false;
+  }
+  return (
+    lower.startsWith('video/') ||
+    lower.startsWith('audio/') ||
+    lower.startsWith('application/octet-stream') ||
+    lower.startsWith('binary/octet-stream') ||
+    lower.startsWith('application/mp4') ||
+    lower === ''
+  );
+}
+
+async function fetchDirectMediaUpstream(targetUrl: string): Promise<globalThis.Response | null> {
+  let currentUrl = await validateMediaUrl(targetUrl);
+  for (let hop = 0; hop < 5; hop += 1) {
+    const headers: Record<string, string> = {
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      Accept: '*/*',
+    };
+    try {
+      const h = new URL(currentUrl).hostname.toLowerCase();
+      if (h.includes('vimeo.com') || h.includes('vimeocdn.com')) {
+        headers.Referer = 'https://vimeo.com/';
+      }
+    } catch {
+      // Ignore
+    }
+
+    const response = await fetch(currentUrl, {
+      redirect: 'manual',
+      signal: AbortSignal.timeout(25000),
+      headers,
+    });
+
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get('location');
+      if (!location) return null;
+      currentUrl = await validateMediaUrl(new URL(location, currentUrl).toString());
+      continue;
+    }
+
+    return response;
+  }
+  return null;
+}
+
+function resolveDirectUrlViaYtDlp(ytdlpPath: string, sourceUrl: string): Promise<string | null> {
+  const normalized = normalizeYtDlpTargetUrl(sourceUrl);
+  return new Promise((resolve) => {
+    execFile(
+      ytdlpPath,
+      [
+        '--no-config',
+        '--no-exec',
+        '--no-warnings',
+        '--no-playlist',
+        '-f',
+        'best[ext=mp4][protocol^=http]/best[protocol^=http]',
+        '-g',
+        ...getYtDlpExtraArgs(sourceUrl),
+        ...normalized.extraArgs,
+        '--',
+        normalized.targetUrl,
+      ],
+      { timeout: 20000, maxBuffer: 1024 * 1024 },
+      (err, stdout) => {
+        if (err) {
+          resolve(null);
+          return;
+        }
+        const firstLine = stdout
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find((l) => /^https?:\/\//i.test(l) && !/\.m3u8(\?|$)/i.test(l) && !/\/drm\//i.test(l));
+        resolve(firstLine || null);
+      },
+    );
+  });
+}
+
+function sendAttachmentHeaders(
+  res: Response,
+  contentType: string,
+  filename: string,
+  contentLength?: string | null,
+): void {
+  const safeAscii = filename.replace(/[^\x20-\x7E]/g, '_');
+  const encodedUtf8 = encodeURIComponent(filename);
+  res.setHeader('Content-Type', contentType || 'application/octet-stream');
+  if (contentLength) res.setHeader('Content-Length', contentLength);
+  res.setHeader(
+    'Content-Disposition',
+    `attachment; filename="${safeAscii}"; filename*=UTF-8''${encodedUtf8}`,
+  );
+  res.setHeader('Cache-Control', 'no-store');
+}
+
 apiRouter.get('/stream', async (req: Request, res: Response) => {
   try {
     const rawTitle = typeof req.query.title === 'string' ? req.query.title : 'yoyo-download';
     const rawExt = (typeof req.query.ext === 'string' ? req.query.ext : 'mp4').toLowerCase().replace(/^\./, '');
     const ext = ALLOWED_STREAM_EXTS.has(rawExt) ? rawExt : 'mp4';
-
-    let currentUrl = await validateMediaUrl(req.query.url);
-    let upstream: globalThis.Response | null = null;
-
-    for (let hop = 0; hop < 5; hop += 1) {
-      const response = await fetch(currentUrl, {
-        redirect: 'manual',
-        signal: AbortSignal.timeout(25000),
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-          Accept: '*/*',
-        },
-      });
-
-      if (response.status >= 300 && response.status < 400) {
-        const location = response.headers.get('location');
-        if (!location) break;
-        currentUrl = await validateMediaUrl(new URL(location, currentUrl).toString());
-        continue;
-      }
-
-      upstream = response;
-      break;
-    }
-
-    if (!upstream || !upstream.ok || !upstream.body) {
-      res.status(502).json({ error: 'Could not stream the media file.', code: 'STREAM_FAILED' });
-      return;
-    }
-
-    const contentType = (upstream.headers.get('content-type') || 'application/octet-stream').toLowerCase();
-    const validType =
-      contentType.startsWith('video/') ||
-      contentType.startsWith('audio/') ||
-      contentType.startsWith('application/octet-stream') ||
-      contentType.startsWith('binary/octet-stream') ||
-      contentType.startsWith('application/mp4') ||
-      contentType === '';
-
-    if (!validType) {
-      res.status(400).json({ error: 'Source did not return a downloadable media stream.', code: 'INVALID_MEDIA_STREAM' });
-      return;
-    }
-
     const baseName = sanitizeDownloadFilename(rawTitle);
     const filename = baseName.toLowerCase().endsWith(`.${ext}`) ? baseName : `${baseName}.${ext}`;
-    const safeAscii = filename.replace(/[^\x20-\x7E]/g, '_');
-    const encodedUtf8 = encodeURIComponent(filename);
 
-    res.setHeader('Content-Type', contentType || 'application/octet-stream');
-    const contentLength = upstream.headers.get('content-length');
-    if (contentLength) res.setHeader('Content-Length', contentLength);
-    res.setHeader(
-      'Content-Disposition',
-      `attachment; filename="${safeAscii}"; filename*=UTF-8''${encodedUtf8}`,
-    );
-    res.setHeader('Cache-Control', 'no-store');
+    const initialUrl = await validateMediaUrl(req.query.url);
+    const upstream = await fetchDirectMediaUpstream(initialUrl);
 
-    const nodeStream = Readable.fromWeb(upstream.body as unknown as NodeWebReadableStream);
-    nodeStream.on('error', () => {
+    if (upstream && upstream.ok && upstream.body) {
+      const contentType = (upstream.headers.get('content-type') || 'application/octet-stream').toLowerCase();
+      if (isValidMediaMime(contentType)) {
+        sendAttachmentHeaders(res, contentType, filename, upstream.headers.get('content-length'));
+        const nodeStream = Readable.fromWeb(upstream.body as unknown as NodeWebReadableStream);
+        nodeStream.on('error', () => {
+          if (!res.headersSent) {
+            res.status(500).json({ error: 'Failed while streaming media.', code: 'STREAM_ERROR' });
+          } else {
+            res.end();
+          }
+        });
+        nodeStream.pipe(res);
+        return;
+      }
+      // Cancel non-media body (e.g. HTML player page) before falling back to yt-dlp
+      await upstream.body.cancel().catch(() => {});
+    }
+
+    // Fallback: use yt-dlp to resolve a direct progressive MP4 URL first, then stream yt-dlp stdout
+    let bins = detectBinaries();
+    if (!bins.ytdlpPath) {
+      bins = await ensureBinariesReady();
+    }
+    if (!bins.ytdlpPath) {
+      res.status(400).json({
+        error: 'Source did not return a downloadable media stream.',
+        code: 'INVALID_MEDIA_STREAM',
+      });
+      return;
+    }
+
+    const directResolved = await resolveDirectUrlViaYtDlp(bins.ytdlpPath, initialUrl);
+    if (directResolved) {
+      const resolvedUpstream = await fetchDirectMediaUpstream(directResolved);
+      if (resolvedUpstream && resolvedUpstream.ok && resolvedUpstream.body) {
+        const resolvedCt = (resolvedUpstream.headers.get('content-type') || 'application/octet-stream').toLowerCase();
+        if (isValidMediaMime(resolvedCt)) {
+          sendAttachmentHeaders(res, resolvedCt, filename, resolvedUpstream.headers.get('content-length'));
+          const nodeStream = Readable.fromWeb(resolvedUpstream.body as unknown as NodeWebReadableStream);
+          nodeStream.on('error', () => {
+            if (!res.headersSent) {
+              res.status(500).json({ error: 'Failed while streaming media.', code: 'STREAM_ERROR' });
+            } else {
+              res.end();
+            }
+          });
+          nodeStream.pipe(res);
+          return;
+        }
+        await resolvedUpstream.body.cancel().catch(() => {});
+      }
+    }
+
+    // Final fallback: stream yt-dlp output directly, buffering first chunk before sending 200 headers
+    const normalized = normalizeYtDlpTargetUrl(initialUrl);
+    const args = [
+      '--no-config',
+      '--no-exec',
+      '--no-warnings',
+      '--no-playlist',
+      '-f',
+      ext === 'mp3' || ext === 'm4a' ? 'bestaudio/best' : 'best[ext=mp4]/best',
+      '-o',
+      '-',
+      ...getYtDlpExtraArgs(initialUrl),
+      ...normalized.extraArgs,
+    ];
+    if (bins.ffmpegPath) {
+      args.push('--ffmpeg-location', path.dirname(bins.ffmpegPath));
+    }
+    args.push('--', normalized.targetUrl);
+
+    const child = spawn(bins.ytdlpPath, args, {
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    const stderrChunks: Buffer[] = [];
+    let headersDispatched = false;
+
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderrChunks.push(chunk);
+    });
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (!headersDispatched) {
+        // Ensure we never send an HTML or JSON error payload as a media stream
+        const head = chunk.subarray(0, 64).toString('utf8').trimStart().toLowerCase();
+        if (head.startsWith('<!doctype') || head.startsWith('<html') || head.startsWith('{"error"')) {
+          child.kill('SIGTERM');
+          if (!res.headersSent) {
+            res.status(400).json({
+              error: 'Source returned a webpage instead of a downloadable media stream.',
+              code: 'INVALID_MEDIA_STREAM',
+            });
+          }
+          return;
+        }
+        headersDispatched = true;
+        sendAttachmentHeaders(res, MIME_BY_EXT[`.${ext}`] || 'video/mp4', filename);
+      }
+      if (!res.writableEnded) {
+        res.write(chunk);
+      }
+    });
+
+    child.on('error', (err) => {
       if (!res.headersSent) {
-        res.status(500).json({ error: 'Failed while streaming media.', code: 'STREAM_ERROR' });
-      } else {
+        res.status(502).json({
+          error: `Could not launch media downloader: ${err.message}`,
+          code: 'STREAM_FAILED',
+        });
+      } else if (!res.writableEnded) {
         res.end();
       }
     });
-    nodeStream.pipe(res);
+
+    child.on('close', (code) => {
+      if (!headersDispatched) {
+        const stderrText = Buffer.concat(stderrChunks).toString('utf8');
+        const classified = classifyMediaError(stderrText);
+        if (!res.headersSent) {
+          res.status(classified.statusCode).json({
+            error: classified.message,
+            code: classified.code,
+          });
+        }
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+      if (code !== 0 && headersDispatched && !res.writableEnded) {
+        res.end();
+      }
+    });
+
+    req.on('close', () => {
+      if (!child.killed) {
+        child.kill('SIGTERM');
+      }
+    });
   } catch (err) {
     sendApiError(res, err);
   }

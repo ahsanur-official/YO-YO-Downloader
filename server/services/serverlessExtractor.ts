@@ -10,6 +10,34 @@ import { validateMediaUrl } from '../utils/validation.ts';
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
+async function safeParseJson<T>(res: Response): Promise<T | null> {
+  const ct = (res.headers.get('content-type') || '').toLowerCase();
+  if (ct && !ct.includes('json') && !ct.includes('text/plain') && !ct.includes('javascript')) {
+    return null;
+  }
+  try {
+    const text = await res.text();
+    if (!text.trim()) return null;
+    return JSON.parse(text) as T;
+  } catch {
+    return null;
+  }
+}
+
+function isDownloadableMediaContentType(ct: string): boolean {
+  const lower = ct.toLowerCase();
+  if (lower.includes('text/html') || lower.includes('application/json') || lower.includes('text/plain')) {
+    return false;
+  }
+  return (
+    lower.startsWith('video/') ||
+    lower.startsWith('audio/') ||
+    lower.startsWith('application/octet-stream') ||
+    lower.startsWith('binary/octet-stream') ||
+    lower.startsWith('application/mp4')
+  );
+}
+
 async function safeFetch(
   initialUrl: string,
   init: RequestInit = {},
@@ -152,7 +180,7 @@ async function tryTikTok(url: string): Promise<MediaInfoResponse | null> {
   });
   if (!res.ok) return null;
 
-  const json = (await res.json()) as {
+  const json = await safeParseJson<{
     code?: number;
     data?: {
       id?: string;
@@ -169,9 +197,9 @@ async function tryTikTok(url: string): Promise<MediaInfoResponse | null> {
       wm_size?: number;
       music?: string;
     };
-  };
+  }>(res);
 
-  if (json.code !== 0 || !json.data) return null;
+  if (!json || json.code !== 0 || !json.data) return null;
   const d = json.data;
   const videoFormats: VideoFormatOption[] = [];
 
@@ -274,7 +302,7 @@ async function tryVimeo(url: string): Promise<MediaInfoResponse | null> {
   });
   if (!res.ok) return null;
 
-  const cfg = (await res.json()) as {
+  const cfg = await safeParseJson<{
     video?: {
       id?: number;
       title?: string;
@@ -291,12 +319,27 @@ async function tryVimeo(url: string): Promise<MediaInfoResponse | null> {
           mime?: string;
           quality?: string;
         }>;
+        hls?: { cdns?: Record<string, { url?: string; avc_url?: string }> };
+        dash?: { cdns?: Record<string, { url?: string; avc_url?: string }> };
       };
     };
-  };
+  }>(res);
+  if (!cfg) return null;
 
   const progressive = cfg.request?.files?.progressive || [];
-  if (!progressive.length) return null;
+  if (!progressive.length) {
+    const adaptiveUrls = [
+      ...Object.values(cfg.request?.files?.hls?.cdns || {}).flatMap((c) => [c.url, c.avc_url]),
+      ...Object.values(cfg.request?.files?.dash?.cdns || {}).flatMap((c) => [c.url, c.avc_url]),
+    ].filter((u): u is string => Boolean(u));
+    if (adaptiveUrls.length > 0 && adaptiveUrls.every((u) => /\/(?:playlist\/drm|drm\/(?:cbcs|cenc))\b/i.test(u))) {
+      throw Object.assign(
+        new Error('This Vimeo video is DRM-protected (encrypted) by the uploader and cannot be downloaded.'),
+        { statusCode: 403, code: 'DRM_PROTECTED' },
+      );
+    }
+    return null;
+  }
 
   const videoFormats: VideoFormatOption[] = progressive
     .filter((f) => f.url && /^https?:\/\//i.test(f.url) && f.height)
@@ -361,7 +404,7 @@ async function tryTwitterX(url: string): Promise<MediaInfoResponse | null> {
   );
   if (!res.ok) return null;
 
-  const data = (await res.json()) as {
+  const data = await safeParseJson<{
     text?: string;
     user?: { name?: string; screen_name?: string };
     mediaDetails?: Array<{
@@ -371,9 +414,9 @@ async function tryTwitterX(url: string): Promise<MediaInfoResponse | null> {
         variants?: Array<{ bitrate?: number; content_type?: string; url?: string }>;
       };
     }>;
-  };
+  }>(res);
 
-  const mediaWithVideo = data.mediaDetails?.find((m) => m.video_info?.variants?.length);
+  const mediaWithVideo = data?.mediaDetails?.find((m) => m.video_info?.variants?.length);
   if (!mediaWithVideo?.video_info?.variants) return null;
 
   const mp4Variants = mediaWithVideo.video_info.variants
@@ -409,8 +452,8 @@ async function tryTwitterX(url: string): Promise<MediaInfoResponse | null> {
   return {
     id: tweetId,
     url,
-    title: (data.text || 'X Video').replace(/https?:\/\/t\.co\/\S+/g, '').trim() || 'X Video',
-    uploader: data.user?.name || data.user?.screen_name || 'X User',
+    title: (data?.text || 'X Video').replace(/https?:\/\/t\.co\/\S+/g, '').trim() || 'X Video',
+    uploader: data?.user?.name || data?.user?.screen_name || 'X User',
     platform: 'X / Twitter',
     duration: durationSec,
     thumbnail: mediaWithVideo.media_url_https || null,
@@ -438,7 +481,7 @@ async function tryReddit(url: string): Promise<MediaInfoResponse | null> {
   });
   if (!res.ok) return null;
 
-  const payload = (await res.json()) as Array<{
+  const payload = await safeParseJson<Array<{
     data?: {
       children?: Array<{
         data?: {
@@ -452,7 +495,7 @@ async function tryReddit(url: string): Promise<MediaInfoResponse | null> {
         };
       }>;
     };
-  }>;
+  }>>(res);
 
   const post = payload?.[0]?.data?.children?.[0]?.data;
   const rv = post?.secure_media?.reddit_video;
@@ -569,7 +612,7 @@ async function tryYouTubeServerless(url: string): Promise<MediaInfoResponse | nu
         signal: AbortSignal.timeout(12000),
       });
 
-      const data = (await res.json()) as {
+      const data = await safeParseJson<{
         playabilityStatus?: { status?: string; reason?: string };
         videoDetails?: {
           title?: string;
@@ -597,7 +640,11 @@ async function tryYouTubeServerless(url: string): Promise<MediaInfoResponse | nu
             contentLength?: string;
           }>;
         };
-      };
+      }>(res);
+      if (!data) {
+        if (res.status === 403 || res.status === 429) sawBotCheck = true;
+        continue;
+      }
 
       const status = data.playabilityStatus?.status || '';
       const reason = (data.playabilityStatus?.reason || '').toLowerCase();
@@ -723,13 +770,40 @@ async function tryOpenGraphHtml(url: string): Promise<MediaInfoResponse | null> 
 
   if (!directMediaUrl || !/^https?:\/\//i.test(directMediaUrl)) return null;
 
+  // Verify the extracted og:video / source URL actually resolves to a downloadable media stream (never an HTML embed page)
+  let verifiedUrl = directMediaUrl;
+  let verifiedSize: number | null = null;
+  let verifiedContentType = '';
+  try {
+    let probe = await safeFetch(directMediaUrl, { method: 'HEAD' });
+    if (probe.response.status === 405 || probe.response.status === 501) {
+      probe = await safeFetch(directMediaUrl, {
+        method: 'GET',
+        headers: { Range: 'bytes=0-0' },
+      });
+    }
+    if (!probe.response.ok) return null;
+    verifiedContentType = probe.response.headers.get('content-type') || '';
+    if (!isDownloadableMediaContentType(verifiedContentType)) {
+      return null;
+    }
+    verifiedUrl = probe.finalUrl;
+    const len = probe.response.headers.get('content-length');
+    verifiedSize = len ? Number(len) || null : null;
+  } catch {
+    return null;
+  }
+
   const title =
     extractMetaTag(html, 'og:title') ||
     /<title[^>]*>([^<]+)<\/title>/i.exec(html)?.[1]?.trim() ||
     'Web Media';
   const thumbnail = extractMetaTag(html, 'og:image');
   const siteName = extractMetaTag(html, 'og:site_name') || new URL(finalUrl).hostname;
-  const isAudio = Boolean(!ogVideo && ogAudio) || /\.(mp3|m4a|wav|flac|ogg)(\?|$)/i.test(directMediaUrl);
+  const isAudio =
+    verifiedContentType.toLowerCase().startsWith('audio/') ||
+    Boolean(!ogVideo && ogAudio) ||
+    /\.(mp3|m4a|wav|flac|ogg)(\?|$)/i.test(verifiedUrl);
 
   return {
     id: `og-${Date.now()}`,
@@ -752,14 +826,14 @@ async function tryOpenGraphHtml(url: string): Promise<MediaInfoResponse | null> 
             formatId: 'og-mp4',
             height: 720,
             qualityLabel: 'Original',
-            container: directMediaUrl.includes('.webm') ? 'webm' : 'mp4',
+            container: verifiedUrl.includes('.webm') ? 'webm' : 'mp4',
             fps: 30,
-            fileSizeBytes: null,
+            fileSizeBytes: verifiedSize,
             vcodec: null,
             acodec: null,
             hasAudio: true,
             recommended: true,
-            directUrl: directMediaUrl,
+            directUrl: verifiedUrl,
           },
         ],
     audioFormats: isAudio
@@ -769,10 +843,10 @@ async function tryOpenGraphHtml(url: string): Promise<MediaInfoResponse | null> 
             format: 'mp3',
             bitrate: '192',
             label: 'MP3 · Original',
-            estimatedBytes: null,
+            estimatedBytes: verifiedSize,
             lossless: false,
             recommended: true,
-            directUrl: directMediaUrl,
+            directUrl: verifiedUrl,
           },
         ]
       : [],

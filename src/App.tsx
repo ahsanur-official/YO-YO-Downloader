@@ -279,14 +279,35 @@ export default function App() {
 
     try {
       const response = await fetch(streamUrl, { signal: controller.signal });
-      if (!response.ok) {
-        const errJson = await response.json().catch(() => ({}));
-        throw new Error(errJson.error || `Stream failed with status ${response.status}.`);
+      const rawContentType = (response.headers.get('content-type') || '').toLowerCase();
+
+      if (!response.ok || rawContentType.includes('application/json') || rawContentType.includes('text/html')) {
+        const bodyText = await response.text().catch(() => '');
+        if (rawContentType.includes('application/json') && bodyText.trim()) {
+          try {
+            const errJson = JSON.parse(bodyText) as { error?: string };
+            throw new Error(errJson.error || `Stream failed with status ${response.status}.`);
+          } catch (parseErr) {
+            if (parseErr instanceof Error && !parseErr.message.includes('JSON')) {
+              throw parseErr;
+            }
+          }
+        }
+        const cleaned = bodyText
+          .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+          .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+          .replace(/<[^>]+>/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 200);
+        throw new Error(
+          cleaned || `Source did not return a downloadable media stream (HTTP ${response.status}).`,
+        );
       }
 
       const contentLengthHeader = response.headers.get('content-length');
       const totalBytes = contentLengthHeader ? Number(contentLengthHeader) || null : null;
-      const contentType = response.headers.get('content-type') || 'application/octet-stream';
+      const contentType = rawContentType || 'application/octet-stream';
 
       const chunks: BlobPart[] = [];
       let downloaded = 0;
