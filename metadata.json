@@ -1,0 +1,8 @@
+{
+  "name": "GrabIt",
+  "description": "Fast, full-stack video and audio downloader powered by yt-dlp and FFmpeg with format selection, trimming, subtitles, playlist ZIPs, and concurrent download queues.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

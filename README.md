@@ -1,11 +1,25 @@
-<div align="center">
+# YO YO Downloader — Full-Stack Video & Audio Downloader (PWA)
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+YO YO Downloader is an installable Progressive Web App (PWA) built with **React, TypeScript, Tailwind CSS, Framer Motion, Node.js, and Express**, powered by **yt-dlp** and **FFmpeg**.
 
-  <h1>Built with AI Studio</h2>
+## Run Locally
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+```bash
+cp .env.example .env
+npm install
+npm run dev
+```
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+Open `http://localhost:3000`.
 
-</div>
+## Deploy with Vercel + Docker Backend
+
+Vercel hosts the static Vite PWA frontend (`vercel.json` is preconfigured for Vite builds, PWA service workers, and SPA routing). Because Vercel Serverless Functions cannot run `yt-dlp`, `FFmpeg`, or long-running SSE streams, deploy the Docker backend to **Railway**, **Render**, or a **VPS** and connect them:
+
+1. **Deploy Backend (Railway / Render / VPS)** using the included `Dockerfile`:
+   - Set `CORS_ORIGIN=https://your-yoyo-app.vercel.app`
+   - Optional for YouTube on cloud IPs: set `YTDLP_COOKIES_B64` (base64-encoded Netscape `cookies.txt`) or `YTDLP_PROXY`
+2. **Deploy Frontend on Vercel**:
+   - Import the repo in Vercel (`vercel.json` auto-configures `npm run build` and `dist`)
+   - Add environment variable: `VITE_API_BASE_URL=https://your-backend-url.up.railway.app`
+   - Redeploy — your app is live and installable as a mobile/desktop PWA!

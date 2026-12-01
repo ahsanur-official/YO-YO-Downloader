@@ -1,0 +1,8 @@
+node_modules
+dist
+tmp
+bin
+.git
+.env
+.env.local
+*.log
