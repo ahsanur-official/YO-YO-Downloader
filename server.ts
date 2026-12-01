@@ -18,27 +18,25 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
 
-  // Allow explicit cross-origin frontends (e.g. Vercel/Netlify) when CORS_ORIGIN is configured
+  // Allow cross-origin frontends (e.g. Vercel/Netlify) by default; restrict when CORS_ORIGIN is set
   const allowedOrigins = (process.env.CORS_ORIGIN || '')
     .split(',')
-    .map((o) => o.trim())
+    .map((o) => o.trim().replace(/\/+$/, ''))
     .filter(Boolean);
 
-  if (allowedOrigins.length > 0) {
-    app.use(
-      cors({
-        origin(origin, callback) {
-          if (!origin || allowedOrigins.includes(origin)) {
-            callback(null, true);
-          } else {
-            callback(new Error('Origin not allowed by CORS'));
-          }
-        },
-        methods: ['GET', 'POST', 'OPTIONS'],
-        allowedHeaders: ['Content-Type'],
-      }),
-    );
-  }
+  app.use(
+    cors({
+      origin(origin, callback) {
+        if (!origin || allowedOrigins.length === 0 || allowedOrigins.includes(origin.replace(/\/+$/, ''))) {
+          callback(null, true);
+        } else {
+          callback(new Error('Origin not allowed by CORS'));
+        }
+      },
+      methods: ['GET', 'POST', 'OPTIONS'],
+      allowedHeaders: ['Content-Type'],
+    }),
+  );
 
   // Strict request body limit for safety
   app.use(express.json({ limit: '64kb' }));

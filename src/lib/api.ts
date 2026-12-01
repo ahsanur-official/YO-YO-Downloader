@@ -1,6 +1,67 @@
 import type { DownloadRequest, JobProgress, MediaInfo } from '../types/media';
 
-const API_BASE = (import.meta.env.VITE_API_BASE_URL || '').replace(/\/$/, '');
+function normalizeApiBase(raw: string | undefined | null): string {
+  if (!raw) return '';
+  let value = raw.trim();
+  if (!value) return '';
+  if (!/^https?:\/\//i.test(value)) {
+    const isLocal = /^(localhost|127\.0\.0\.1)(:|\/|$)/i.test(value);
+    value = `${isLocal ? 'http' : 'https'}://${value}`;
+  }
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    const cleaned = `${parsed.origin}${parsed.pathname}`
+      .replace(/\/api\/?$/i, '')
+      .replace(/\/+$/, '');
+    if (typeof window !== 'undefined' && cleaned === window.location.origin) {
+      return '';
+    }
+    return cleaned;
+  } catch {
+    return '';
+  }
+}
+
+let resolvedApiBase = normalizeApiBase(import.meta.env.VITE_API_BASE_URL);
+let healthCheckPromise: Promise<string> | null = null;
+
+async function ensureApiBase(): Promise<string> {
+  if (resolvedApiBase) return resolvedApiBase;
+  if (!healthCheckPromise) {
+    healthCheckPromise = (async () => {
+      try {
+        const res = await fetch('/api/health', {
+          cache: 'no-store',
+          signal: AbortSignal.timeout(4000),
+        });
+        if (res.ok) {
+          const ct = (res.headers.get('content-type') || '').toLowerCase();
+          if (ct.includes('application/json')) {
+            const data = (await res.json()) as {
+              engine?: string;
+              backendUrl?: string | null;
+            };
+            if (data.engine === 'serverless' && data.backendUrl) {
+              const discovered = normalizeApiBase(data.backendUrl);
+              if (discovered) {
+                resolvedApiBase = discovered;
+              }
+            }
+          }
+        }
+      } catch {
+        // Ignore health discovery errors; fall back to same-origin
+      }
+      return resolvedApiBase;
+    })();
+  }
+  return healthCheckPromise;
+}
+
+function getApiBase(): string {
+  return resolvedApiBase;
+}
 
 export class ApiError extends Error {
   public readonly code: string;
@@ -25,7 +86,7 @@ async function parseJsonResponse<T>(res: Response): Promise<T> {
       );
     }
     throw new ApiError(
-      `Unexpected server response (HTTP ${res.status}). Verify your backend service is running.`,
+      `Unexpected server response (HTTP ${res.status}). If your Render backend is waking up from sleep, wait 30 seconds and try again.`,
       'INVALID_RESPONSE',
       res.status,
     );
@@ -42,8 +103,9 @@ async function parseJsonResponse<T>(res: Response): Promise<T> {
 }
 
 export async function fetchMediaInfoApi(url: string, signal?: AbortSignal): Promise<MediaInfo> {
+  const base = await ensureApiBase();
   try {
-    const res = await fetch(`${API_BASE}/api/info`, {
+    const res = await fetch(`${base}/api/info`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url }),
@@ -54,7 +116,9 @@ export async function fetchMediaInfoApi(url: string, signal?: AbortSignal): Prom
     if (err instanceof ApiError) throw err;
     if (err instanceof DOMException && err.name === 'AbortError') throw err;
     throw new ApiError(
-      'Unable to reach the GrabIt server. Check your internet connection and verify the backend is running.',
+      base
+        ? 'Unable to reach your backend server. If Render free tier is waking up from sleep, wait 30 seconds and try again.'
+        : 'Unable to reach the YO YO Downloader server. Check your internet connection and verify the backend is running.',
       'NETWORK_ERROR',
       0,
     );
@@ -62,8 +126,9 @@ export async function fetchMediaInfoApi(url: string, signal?: AbortSignal): Prom
 }
 
 export async function startDownloadApi(payload: DownloadRequest): Promise<JobProgress> {
+  const base = await ensureApiBase();
   try {
-    const res = await fetch(`${API_BASE}/api/download`, {
+    const res = await fetch(`${base}/api/download`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -83,28 +148,29 @@ export async function controlDownloadApi(
   jobId: string,
   action: 'pause' | 'resume' | 'cancel',
 ): Promise<JobProgress> {
-  const res = await fetch(`${API_BASE}/api/download/${encodeURIComponent(jobId)}/${action}`, {
+  const base = await ensureApiBase();
+  const res = await fetch(`${base}/api/download/${encodeURIComponent(jobId)}/${action}`, {
     method: 'POST',
   });
   return parseJsonResponse<JobProgress>(res);
 }
 
 export function getProgressStreamUrl(jobId: string): string {
-  return `${API_BASE}/api/progress/${encodeURIComponent(jobId)}`;
+  return `${getApiBase()}/api/progress/${encodeURIComponent(jobId)}`;
 }
 
 export function getFileDownloadUrl(jobId: string): string {
-  return `${API_BASE}/api/file/${encodeURIComponent(jobId)}`;
+  return `${getApiBase()}/api/file/${encodeURIComponent(jobId)}`;
 }
 
 export function getThumbnailDownloadUrl(url: string, title: string): string {
   const params = new URLSearchParams({ url, title });
-  return `${API_BASE}/api/thumbnail?${params.toString()}`;
+  return `${getApiBase()}/api/thumbnail?${params.toString()}`;
 }
 
 export function getDirectStreamUrl(url: string, title: string, ext: string): string {
   const params = new URLSearchParams({ url, title, ext });
-  return `${API_BASE}/api/stream?${params.toString()}`;
+  return `${getApiBase()}/api/stream?${params.toString()}`;
 }
 
 export function triggerBrowserDownload(url: string, filename?: string): void {
