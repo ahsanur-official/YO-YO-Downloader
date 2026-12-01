@@ -3,7 +3,7 @@ FROM node:22-slim AS builder
 
 WORKDIR /app
 COPY package.json package-lock.json* ./
-RUN npm ci
+RUN if [ -f package-lock.json ]; then npm ci; else npm install --no-audit --no-fund; fi
 
 COPY . .
 RUN npm run build
@@ -23,7 +23,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   && rm -rf /var/lib/apt/lists/*
 
 # Create non-root user for security
-RUN useradd -m -u 1001 grabit
+RUN useradd -m -u 1001 yoyo
 WORKDIR /app
 
 COPY --from=builder /app/package.json ./package.json
@@ -32,9 +32,9 @@ COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/server.ts ./server.ts
 COPY --from=builder /app/server ./server
 
-RUN mkdir -p /app/tmp && chown -R grabit:grabit /app
+RUN mkdir -p /app/tmp && chown -R yoyo:yoyo /app
 
-USER grabit
+USER yoyo
 
 ENV NODE_ENV=production
 ENV PORT=3000
@@ -43,6 +43,6 @@ ENV TEMP_DIR=/app/tmp
 EXPOSE 3000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:3000/api/health || exit 1
+  CMD curl -fsS http://127.0.0.1:${PORT:-3000}/api/health || exit 1
 
 CMD ["node", "server.ts"]

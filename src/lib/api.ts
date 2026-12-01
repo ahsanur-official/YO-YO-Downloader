@@ -102,6 +102,11 @@ export function getThumbnailDownloadUrl(url: string, title: string): string {
   return `${API_BASE}/api/thumbnail?${params.toString()}`;
 }
 
+export function getDirectStreamUrl(url: string, title: string, ext: string): string {
+  const params = new URLSearchParams({ url, title, ext });
+  return `${API_BASE}/api/stream?${params.toString()}`;
+}
+
 export function triggerBrowserDownload(url: string, filename?: string): void {
   const link = document.createElement('a');
   link.href = url;

@@ -12,6 +12,7 @@ import type {
 import { detectBinaries } from '../utils/binaries.ts';
 import { classifyMediaError } from '../utils/errors.ts';
 import { getYtDlpExtraArgs } from '../utils/ytdlpArgs.ts';
+import { extractMediaServerless } from './serverlessExtractor.ts';
 
 interface RawYtDlpFormat {
   format_id?: string;
@@ -335,10 +336,7 @@ function runYtDlpJson(ytdlpPath: string, args: string[], timeoutMs = 45000): Pro
 export async function fetchMediaInfo(validatedUrl: string): Promise<MediaInfoResponse> {
   const binaries = detectBinaries();
   if (!binaries.ytdlpPath) {
-    throw Object.assign(new Error('yt-dlp is not installed on the server.'), {
-      code: 'YTDLP_MISSING',
-      statusCode: 503,
-    });
+    return extractMediaServerless(validatedUrl);
   }
 
   try {
@@ -442,6 +440,7 @@ export async function fetchMediaInfo(validatedUrl: string): Promise<MediaInfoRes
       videoFormats,
       audioFormats,
       subtitles,
+      engine: 'ytdlp',
       capabilities: {
         hasFfmpeg: binaries.hasFfmpeg,
         hasAria2c: binaries.hasAria2c,

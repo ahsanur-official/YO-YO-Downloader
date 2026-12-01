@@ -2,6 +2,8 @@ import express, { type Request, type Response } from 'express';
 import rateLimit from 'express-rate-limit';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
 import type { DownloadRequestPayload } from '../types.ts';
 import { downloadManager } from '../services/downloadManager.ts';
 import { fetchMediaInfo } from '../services/mediaInfo.ts';
@@ -346,6 +348,86 @@ apiRouter.get('/thumbnail', async (req: Request, res: Response) => {
     res.setHeader('Content-Type', contentType);
     res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
     res.send(Buffer.from(arrayBuffer));
+  } catch (err) {
+    sendApiError(res, err);
+  }
+});
+
+const ALLOWED_STREAM_EXTS = new Set(['mp4', 'webm', 'mkv', 'mp3', 'm4a', 'wav', 'flac', 'opus', 'ogg']);
+
+apiRouter.get('/stream', async (req: Request, res: Response) => {
+  try {
+    const rawTitle = typeof req.query.title === 'string' ? req.query.title : 'yoyo-download';
+    const rawExt = (typeof req.query.ext === 'string' ? req.query.ext : 'mp4').toLowerCase().replace(/^\./, '');
+    const ext = ALLOWED_STREAM_EXTS.has(rawExt) ? rawExt : 'mp4';
+
+    let currentUrl = await validateMediaUrl(req.query.url);
+    let upstream: globalThis.Response | null = null;
+
+    for (let hop = 0; hop < 5; hop += 1) {
+      const response = await fetch(currentUrl, {
+        redirect: 'manual',
+        signal: AbortSignal.timeout(25000),
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          Accept: '*/*',
+        },
+      });
+
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get('location');
+        if (!location) break;
+        currentUrl = await validateMediaUrl(new URL(location, currentUrl).toString());
+        continue;
+      }
+
+      upstream = response;
+      break;
+    }
+
+    if (!upstream || !upstream.ok || !upstream.body) {
+      res.status(502).json({ error: 'Could not stream the media file.', code: 'STREAM_FAILED' });
+      return;
+    }
+
+    const contentType = (upstream.headers.get('content-type') || 'application/octet-stream').toLowerCase();
+    const validType =
+      contentType.startsWith('video/') ||
+      contentType.startsWith('audio/') ||
+      contentType.startsWith('application/octet-stream') ||
+      contentType.startsWith('binary/octet-stream') ||
+      contentType.startsWith('application/mp4') ||
+      contentType === '';
+
+    if (!validType) {
+      res.status(400).json({ error: 'Source did not return a downloadable media stream.', code: 'INVALID_MEDIA_STREAM' });
+      return;
+    }
+
+    const baseName = sanitizeDownloadFilename(rawTitle);
+    const filename = baseName.toLowerCase().endsWith(`.${ext}`) ? baseName : `${baseName}.${ext}`;
+    const safeAscii = filename.replace(/[^\x20-\x7E]/g, '_');
+    const encodedUtf8 = encodeURIComponent(filename);
+
+    res.setHeader('Content-Type', contentType || 'application/octet-stream');
+    const contentLength = upstream.headers.get('content-length');
+    if (contentLength) res.setHeader('Content-Length', contentLength);
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${safeAscii}"; filename*=UTF-8''${encodedUtf8}`,
+    );
+    res.setHeader('Cache-Control', 'no-store');
+
+    const nodeStream = Readable.fromWeb(upstream.body as unknown as NodeWebReadableStream);
+    nodeStream.on('error', () => {
+      if (!res.headersSent) {
+        res.status(500).json({ error: 'Failed while streaming media.', code: 'STREAM_ERROR' });
+      } else {
+        res.end();
+      }
+    });
+    nodeStream.pipe(res);
   } catch (err) {
     sendApiError(res, err);
   }

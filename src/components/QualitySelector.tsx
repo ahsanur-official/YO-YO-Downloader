@@ -117,6 +117,7 @@ export const QualitySelector: React.FC<QualitySelectorProps> = memo(
           downloadAsZip: shouldZip,
           title: media.title,
           thumbnail: media.thumbnail,
+          directUrl: selectedVideo.directUrl,
         };
         const summary = `${selectedVideo.qualityLabel} · ${container.toUpperCase()} · ${selectedVideo.fps}fps${shouldZip ? ' · ZIP' : ''}`;
         onStartDownload(payload, summary);
@@ -134,6 +135,7 @@ export const QualitySelector: React.FC<QualitySelectorProps> = memo(
           downloadAsZip: shouldZip,
           title: media.title,
           thumbnail: media.thumbnail,
+          directUrl: selectedAudio.directUrl,
         };
         const summary = `${selectedAudio.lossless ? `${selectedAudio.format.toUpperCase()} Lossless` : `${selectedAudio.format.toUpperCase()} ${selectedAudio.bitrate} kbps`}${shouldZip ? ' · ZIP' : ''}`;
         onStartDownload(payload, summary);
@@ -190,15 +192,16 @@ export const QualitySelector: React.FC<QualitySelectorProps> = memo(
               type="button"
               role="tab"
               aria-selected={mode === 'audio'}
+              disabled={media.audioFormats.length === 0}
               onClick={() => setMode('audio')}
-              className={`inline-flex min-h-[40px] items-center gap-2 rounded-lg px-4 text-sm font-medium transition-all whitespace-nowrap shrink-0 cursor-pointer ${
+              className={`inline-flex min-h-[40px] items-center gap-2 rounded-lg px-4 text-sm font-medium transition-all whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40 ${
                 mode === 'audio'
                   ? 'bg-white dark:bg-[#1B2545] text-slate-950 dark:text-white shadow-sm'
                   : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
               }`}
             >
               <FileAudio className="h-4 w-4 text-cyan-600 dark:text-cyan-400" aria-hidden="true" />
-              <span>Audio</span>
+              <span>Audio ({media.audioFormats.length})</span>
             </button>
           </div>
 

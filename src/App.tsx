@@ -11,12 +11,13 @@ import {
   ApiError,
   controlDownloadApi,
   fetchMediaInfoApi,
+  getDirectStreamUrl,
   getFileDownloadUrl,
   getProgressStreamUrl,
   startDownloadApi,
   triggerBrowserDownload,
 } from './lib/api';
-import { looksLikeUrl } from './lib/format';
+import { formatBytes, formatDuration, looksLikeUrl } from './lib/format';
 import {
   appendHistoryItem,
   clearHistoryStorage,
@@ -66,6 +67,7 @@ export default function App() {
   const infoAbortRef = useRef<AbortController | null>(null);
   const lastFetchedUrlRef = useRef<string>('');
   const eventSourcesRef = useRef<Map<string, EventSource>>(new Map());
+  const directAbortsRef = useRef<Map<string, AbortController>>(new Map());
 
   useEffect(() => {
     const root = document.documentElement;
@@ -83,11 +85,16 @@ export default function App() {
 
   useEffect(() => {
     const sources = eventSourcesRef.current;
+    const directAborts = directAbortsRef.current;
     return () => {
       for (const es of sources.values()) {
         es.close();
       }
       sources.clear();
+      for (const ctrl of directAborts.values()) {
+        ctrl.abort();
+      }
+      directAborts.clear();
       infoAbortRef.current?.abort();
     };
   }, []);
@@ -224,8 +231,203 @@ export default function App() {
     [],
   );
 
+  const runDirectStreamDownload = useCallback(async (pending: PendingDownload) => {
+    const directUrl = pending.request.directUrl;
+    if (!directUrl) return;
+
+    const jobId = `direct-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const ext =
+      pending.request.mode === 'audio'
+        ? pending.request.audioFormat || 'mp3'
+        : pending.request.container || 'mp4';
+    const cleanTitle = (pending.meta.title || 'yoyo-download')
+      .replace(/[\\/:*?"<>|]+/g, '_')
+      .slice(0, 120);
+    const filename = `${cleanTitle}.${ext}`;
+    const streamUrl = getDirectStreamUrl(directUrl, cleanTitle, ext);
+    const controller = new AbortController();
+    directAbortsRef.current.set(jobId, controller);
+
+    const initialItem: QueueItem = {
+      jobId,
+      title: pending.meta.title,
+      uploader: pending.meta.uploader,
+      thumbnail: pending.meta.thumbnail,
+      url: pending.request.url,
+      qualitySummary: pending.qualitySummary,
+      mode: pending.request.mode,
+      request: pending.request,
+      progress: {
+        jobId,
+        status: 'downloading',
+        percent: 0,
+        speed: 'Starting...',
+        eta: '—',
+        downloadedBytes: 0,
+        totalBytes: null,
+        stage: 'Streaming from source',
+        filename,
+        fileSize: null,
+        error: null,
+        errorCode: null,
+      },
+      autoSaved: false,
+      createdAt: Date.now(),
+    };
+
+    setQueue((prev) => [initialItem, ...prev]);
+
+    try {
+      const response = await fetch(streamUrl, { signal: controller.signal });
+      if (!response.ok) {
+        const errJson = await response.json().catch(() => ({}));
+        throw new Error(errJson.error || `Stream failed with status ${response.status}.`);
+      }
+
+      const contentLengthHeader = response.headers.get('content-length');
+      const totalBytes = contentLengthHeader ? Number(contentLengthHeader) || null : null;
+      const contentType = response.headers.get('content-type') || 'application/octet-stream';
+
+      const chunks: BlobPart[] = [];
+      let downloaded = 0;
+      const startedAt = performance.now();
+      let lastUiUpdate = 0;
+
+      if (response.body) {
+        const reader = response.body.getReader();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            chunks.push(value);
+            downloaded += value.byteLength;
+            const now = performance.now();
+            if (now - lastUiUpdate >= 120) {
+              lastUiUpdate = now;
+              const elapsedSec = Math.max(0.1, (now - startedAt) / 1000);
+              const bytesPerSec = downloaded / elapsedSec;
+              const speedStr = `${formatBytes(bytesPerSec)}/s`;
+              const percent = totalBytes
+                ? Math.min(99, Math.round((downloaded / totalBytes) * 1000) / 10)
+                : Math.min(95, Math.round((1 - Math.exp(-downloaded / (4 * 1024 * 1024))) * 95));
+              const etaStr =
+                totalBytes && bytesPerSec > 0
+                  ? formatDuration(Math.max(0, (totalBytes - downloaded) / bytesPerSec))
+                  : '—';
+
+              setQueue((prev) =>
+                prev.map((q) =>
+                  q.jobId === jobId
+                    ? {
+                        ...q,
+                        progress: {
+                          ...q.progress,
+                          status: 'downloading',
+                          percent,
+                          speed: speedStr,
+                          eta: etaStr,
+                          downloadedBytes: downloaded,
+                          totalBytes,
+                          stage: 'Streaming file',
+                        },
+                      }
+                    : q,
+                ),
+              );
+            }
+          }
+        }
+      } else {
+        const blobFallback = await response.blob();
+        chunks.push(blobFallback);
+        downloaded = blobFallback.size;
+      }
+
+      const finalBlob = new Blob(chunks, { type: contentType });
+      const blobUrl = URL.createObjectURL(finalBlob);
+
+      setQueue((prev) =>
+        prev.map((q) =>
+          q.jobId === jobId
+            ? {
+                ...q,
+                blobUrl,
+                autoSaved: true,
+                progress: {
+                  ...q.progress,
+                  status: 'completed',
+                  percent: 100,
+                  speed: '—',
+                  eta: 'Done',
+                  downloadedBytes: finalBlob.size,
+                  totalBytes: finalBlob.size,
+                  fileSize: finalBlob.size,
+                  filename,
+                  stage: 'Ready to save',
+                },
+              }
+            : q,
+        ),
+      );
+
+      triggerBrowserDownload(blobUrl, filename);
+      const nextHistory = appendHistoryItem({
+        id: `${jobId}-${Date.now()}`,
+        url: pending.request.url,
+        title: pending.meta.title,
+        uploader: pending.meta.uploader,
+        thumbnail: pending.meta.thumbnail,
+        mode: pending.request.mode,
+        qualitySummary: pending.qualitySummary,
+        fileSize: finalBlob.size,
+        completedAt: Date.now(),
+        request: pending.request,
+      });
+      setHistory(nextHistory);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setQueue((prev) =>
+          prev.map((q) =>
+            q.jobId === jobId
+              ? {
+                  ...q,
+                  progress: { ...q.progress, status: 'cancelled', speed: '—', eta: '—', stage: 'Cancelled' },
+                }
+              : q,
+          ),
+        );
+      } else {
+        const message = err instanceof Error ? err.message : 'Download stream failed.';
+        setQueue((prev) =>
+          prev.map((q) =>
+            q.jobId === jobId
+              ? {
+                  ...q,
+                  progress: {
+                    ...q.progress,
+                    status: 'error',
+                    speed: '—',
+                    eta: '—',
+                    stage: 'Failed',
+                    error: message,
+                  },
+                }
+              : q,
+          ),
+        );
+      }
+    } finally {
+      directAbortsRef.current.delete(jobId);
+    }
+  }, []);
+
   const launchDownload = useCallback(
     async (pending: PendingDownload) => {
+      if (pending.request.directUrl) {
+        void runDirectStreamDownload(pending);
+        return;
+      }
+
       setIsSubmittingDownload(true);
       setInfoError(null);
       try {
@@ -262,7 +464,7 @@ export default function App() {
         setIsSubmittingDownload(false);
       }
     },
-    [subscribeToJob],
+    [runDirectStreamDownload, subscribeToJob],
   );
 
   const requestDownloadWithConsent = useCallback(
@@ -320,6 +522,13 @@ export default function App() {
   }, []);
 
   const handleCancel = useCallback(async (jobId: string) => {
+    const directCtrl = directAbortsRef.current.get(jobId);
+    if (directCtrl) {
+      directCtrl.abort();
+      directAbortsRef.current.delete(jobId);
+      return;
+    }
+
     const es = eventSourcesRef.current.get(jobId);
     if (es) {
       es.close();
@@ -341,6 +550,7 @@ export default function App() {
 
   const handleRetry = useCallback(
     (item: QueueItem) => {
+      if (item.blobUrl) URL.revokeObjectURL(item.blobUrl);
       setQueue((prev) => prev.filter((q) => q.jobId !== item.jobId));
       void launchDownload({
         request: item.request,
@@ -356,12 +566,21 @@ export default function App() {
   );
 
   const handleRemoveQueueItem = useCallback((jobId: string) => {
+    const directCtrl = directAbortsRef.current.get(jobId);
+    if (directCtrl) {
+      directCtrl.abort();
+      directAbortsRef.current.delete(jobId);
+    }
     const es = eventSourcesRef.current.get(jobId);
     if (es) {
       es.close();
       eventSourcesRef.current.delete(jobId);
     }
-    setQueue((prev) => prev.filter((q) => q.jobId !== jobId));
+    setQueue((prev) => {
+      const target = prev.find((q) => q.jobId === jobId);
+      if (target?.blobUrl) URL.revokeObjectURL(target.blobUrl);
+      return prev.filter((q) => q.jobId !== jobId);
+    });
   }, []);
 
   const handleClearFinished = useCallback(() => {

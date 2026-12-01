@@ -15,6 +15,7 @@ export interface VideoFormatOption {
   acodec: string | null;
   hasAudio: boolean;
   recommended: boolean;
+  directUrl?: string;
 }
 
 export interface AudioFormatOption {
@@ -25,6 +26,7 @@ export interface AudioFormatOption {
   estimatedBytes: number | null;
   lossless: boolean;
   recommended: boolean;
+  directUrl?: string;
 }
 
 export interface SubtitleOption {
@@ -58,6 +60,7 @@ export interface MediaInfo {
   videoFormats: VideoFormatOption[];
   audioFormats: AudioFormatOption[];
   subtitles: SubtitleOption[];
+  engine?: 'ytdlp' | 'serverless';
   capabilities: {
     hasFfmpeg: boolean;
     hasAria2c: boolean;
@@ -83,6 +86,7 @@ export interface DownloadRequest {
   downloadAsZip?: boolean;
   title?: string;
   thumbnail?: string | null;
+  directUrl?: string;
 }
 
 export type JobStatus =
@@ -122,6 +126,7 @@ export interface QueueItem {
   request: DownloadRequest;
   progress: JobProgress;
   autoSaved: boolean;
+  blobUrl?: string;
   createdAt: number;
 }
 

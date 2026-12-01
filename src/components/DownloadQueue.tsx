@@ -207,7 +207,7 @@ const QueueCard: React.FC<{
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
-              {progress.status === 'downloading' && (
+              {progress.status === 'downloading' && !item.request.directUrl && (
                 <RippleButton
                   variant="secondary"
                   size="sm"
@@ -219,7 +219,7 @@ const QueueCard: React.FC<{
                 </RippleButton>
               )}
 
-              {isPaused && (
+              {isPaused && !item.request.directUrl && (
                 <RippleButton
                   variant="secondary"
                   size="sm"
@@ -261,7 +261,7 @@ const QueueCard: React.FC<{
                   size="sm"
                   onClick={() =>
                     triggerBrowserDownload(
-                      getFileDownloadUrl(item.jobId),
+                      item.blobUrl || getFileDownloadUrl(item.jobId),
                       progress.filename || undefined,
                     )
                   }

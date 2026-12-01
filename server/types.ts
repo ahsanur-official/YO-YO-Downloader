@@ -15,6 +15,7 @@ export interface VideoFormatOption {
   acodec: string | null;
   hasAudio: boolean;
   recommended: boolean;
+  directUrl?: string;
 }
 
 export interface AudioFormatOption {
@@ -25,6 +26,7 @@ export interface AudioFormatOption {
   estimatedBytes: number | null;
   lossless: boolean;
   recommended: boolean;
+  directUrl?: string;
 }
 
 export interface SubtitleOption {
@@ -58,6 +60,7 @@ export interface MediaInfoResponse {
   videoFormats: VideoFormatOption[];
   audioFormats: AudioFormatOption[];
   subtitles: SubtitleOption[];
+  engine?: 'ytdlp' | 'serverless';
   capabilities: {
     hasFfmpeg: boolean;
     hasAria2c: boolean;
